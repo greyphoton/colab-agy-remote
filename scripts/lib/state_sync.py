@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover (Windows)
     fcntl = None
 
 
-# Volatile files under $HOME that should never be copied across sessions.
+# Volatile / rebuildable files under $HOME that should never be synced across sessions.
 # NOTE: Do NOT exclude lowercase `cache/` — Antigravity CLI stores
 # `last_conversations.json` and resume DBs in `~/.gemini/antigravity-cli/cache/`.
 HOME_SYNC_EXCLUDES = [
@@ -47,7 +47,31 @@ HOME_SYNC_EXCLUDES = [
     "GPUCache/",
     "crashes/",
     "tmp/",
+    "builtin/",
+    "plugin_bin/",
+    "daemon/",
+    "presence/",
+    "log/",
+    "logs/",
 ]
+
+# Directory names skipped when packing the fast single-file home bundle
+_HOME_BUNDLE_SKIP_DIRS = {
+    "Code Cache",
+    "GPUCache",
+    "crashes",
+    "tmp",
+    "builtin",
+    "plugin_bin",
+    "daemon",
+    "presence",
+    "log",
+    "logs",
+    "__pycache__",
+    "node_modules",
+}
+
+HOME_BUNDLE_NAME = "home_bundle.tar.gz"
 
 
 @contextlib.contextmanager
@@ -240,6 +264,37 @@ def repair_permissions(home_dir: Path) -> None:
             pass
 
 
+def _bundle_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    """Exclude volatile sockets/locks and rebuildable caches when packing home_bundle.tar.gz."""
+    if tarinfo.issym() or tarinfo.islnk() or tarinfo.isfifo() or tarinfo.isdev():
+        return None
+    parts = Path(tarinfo.name).parts
+    if any(part in _HOME_BUNDLE_SKIP_DIRS for part in parts):
+        return None
+    fname = Path(tarinfo.name).name
+    if fname in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+        return None
+    if fname.endswith((".sock", ".lock", ".pid")) or ".log." in fname:
+        return None
+    return tarinfo
+
+
+def _pack_home_bundle(cfg: SessionConfig, dest_archive: Path) -> list[str]:
+    """Pack persisted $HOME paths into a single fast-gzip tar archive (10x faster on Drive FUSE)."""
+    dest_archive.parent.mkdir(parents=True, exist_ok=True)
+    tmp_archive = dest_archive.with_suffix(".gz.tmp")
+    included: list[str] = []
+    # compresslevel=1 is near-instant on Colab CPU while still cutting transfer size 3-4x
+    with tarfile.open(tmp_archive, "w:gz", compresslevel=1) as tar:
+        for rel in cfg.raw["sync"].get("persist_home_paths", []):
+            src = cfg.paths.home_dir / rel
+            if src.exists():
+                tar.add(src, arcname=f"home/{rel}", filter=_bundle_filter)
+                included.append(f"~/{rel}")
+    tmp_archive.replace(dest_archive)
+    return included
+
+
 def _extract_home_archive(archive_path: Path, home_dir: Path) -> list[str]:
     """Safely extract `home/...` members from a tar.gz archive into home_dir."""
     restored: list[str] = []
@@ -328,8 +383,18 @@ def _restore_via_rclone(cfg: SessionConfig) -> dict[str, object]:
     restored: list[str] = []
 
     with sync_lock(cfg.paths.sync_lock_file):
-        # 1. Restore $HOME tracked state in one fast parallel copy
-        if rclone_path_exists(cfg, "state/home"):
+        # 1. Restore $HOME tracked state (prefer fast single-file bundle, fallback to legacy loose files)
+        tmp_bundle = cfg.paths.runtime_dir / HOME_BUNDLE_NAME
+        if rclone_copy_down(cfg, f"state/{HOME_BUNDLE_NAME}", tmp_bundle, is_file=True) and tmp_bundle.is_file():
+            print("      -> unpacking fast home bundle (rclone)...", flush=True)
+            _extract_home_archive(tmp_bundle, cfg.paths.home_dir)
+            restored.append("~/ (home_bundle.tar.gz)")
+            try:
+                tmp_bundle.unlink()
+            except OSError:
+                pass
+        elif rclone_path_exists(cfg, "state/home"):
+            print("      -> restoring legacy state/home (rclone)...", flush=True)
             if rclone_copy_down(
                 cfg,
                 "state/home",
@@ -345,6 +410,7 @@ def _restore_via_rclone(cfg: SessionConfig) -> dict[str, object]:
 
         # 2. Restore /workspace
         if cfg.raw["sync"].get("sync_workspace", True) and rclone_path_exists(cfg, "workspace"):
+            print("      -> restoring /workspace (rclone)...", flush=True)
             syncignore = cfg.paths.repo_root / ".syncignore"
             if rclone_copy_down(
                 cfg,
@@ -414,18 +480,16 @@ def _backup_via_rclone(cfg: SessionConfig, *, reason: str) -> dict[str, object]:
     synced: list[str] = []
 
     with sync_lock(cfg.paths.sync_lock_file):
-        # 1. Sync $HOME tracked paths
-        for rel in cfg.raw["sync"].get("persist_home_paths", []):
-            src = cfg.paths.home_dir / rel
-            if src.exists():
-                if rclone_sync_up(
-                    cfg,
-                    src,
-                    f"state/home/{rel}",
-                    delete=False,
-                    excludes=HOME_SYNC_EXCLUDES,
-                ):
-                    synced.append(f"~/{rel}")
+        # 1. Sync $HOME tracked paths as a single fast bundle (avoids 100s of API calls)
+        local_bundle = cfg.paths.runtime_dir / HOME_BUNDLE_NAME
+        included = _pack_home_bundle(cfg, local_bundle)
+        if included and rclone_sync_up(cfg, local_bundle, f"state/{HOME_BUNDLE_NAME}"):
+            synced.extend(included)
+        try:
+            if local_bundle.exists():
+                local_bundle.unlink()
+        except OSError:
+            pass
 
         # 2. Sync /workspace -> personal Drive (respecting .syncignore)
         if cfg.raw["sync"].get("sync_workspace", True) and cfg.paths.workspace_dir.exists():
@@ -509,22 +573,42 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
 
     with sync_lock(cfg.paths.sync_lock_file):
         # 1. Restore $HOME tracked paths
-        for rel in cfg.raw["sync"].get("persist_home_paths", []):
-            src = cfg.paths.drive_state_home / rel
-            dst = cfg.paths.home_dir / rel
-            if src.exists():
-                if _sync_single_path(src, dst, delete=False):
-                    restored.append(f"~/{rel}")
+        # Prefer single-file bundle (2-4s on Drive FUSE vs minutes for 1000+ loose files)
+        drive_bundle = cfg.paths.drive_root / "state" / HOME_BUNDLE_NAME
+        if drive_bundle.is_file():
+            t_b = time.monotonic()
+            print(f"      -> restoring fast bundle ({HOME_BUNDLE_NAME})...", flush=True)
+            local_bundle = cfg.paths.runtime_dir / HOME_BUNDLE_NAME
+            shutil.copy2(drive_bundle, local_bundle)
+            _extract_home_archive(local_bundle, cfg.paths.home_dir)
+            try:
+                local_bundle.unlink()
+            except OSError:
+                pass
+            restored.append(f"~/ ({HOME_BUNDLE_NAME} in {time.monotonic() - t_b:.1f}s)")
+        else:
+            for rel in cfg.raw["sync"].get("persist_home_paths", []):
+                src = cfg.paths.drive_state_home / rel
+                dst = cfg.paths.home_dir / rel
+                if src.exists():
+                    t_item = time.monotonic()
+                    print(f"      -> restoring ~/{rel} (legacy Drive folder)...", flush=True)
+                    if _sync_single_path(src, dst, delete=False):
+                        restored.append(f"~/{rel} ({time.monotonic() - t_item:.1f}s)")
 
         repair_permissions(cfg.paths.home_dir)
 
         # 1b. Apply any pending one-time seed/*.tar.gz bundles (e.g. imported conversations)
-        restored.extend(_apply_pending_seeds(cfg, backend="drive_mount"))
+        seeds = _apply_pending_seeds(cfg, backend="drive_mount")
+        if seeds:
+            print(f"      -> applied seed bundles: {seeds}", flush=True)
+        restored.extend(seeds)
 
         # 2. Restore /workspace if Drive has content
         if cfg.raw["sync"].get("sync_workspace", True) and cfg.paths.drive_workspace.exists():
             has_items = any(cfg.paths.drive_workspace.iterdir())
             if has_items:
+                print(f"      -> restoring {cfg.paths.workspace_dir}...", flush=True)
                 syncignore = cfg.paths.repo_root / ".syncignore"
                 _rsync_dir(
                     cfg.paths.drive_workspace,
@@ -598,13 +682,21 @@ def backup_to_drive(cfg: SessionConfig, *, reason: str = "periodic") -> dict[str
     synced: list[str] = []
 
     with sync_lock(cfg.paths.sync_lock_file):
-        # 1. Sync $HOME tracked paths
-        for rel in cfg.raw["sync"].get("persist_home_paths", []):
-            src = cfg.paths.home_dir / rel
-            dst = cfg.paths.drive_state_home / rel
-            if src.exists():
-                if _sync_single_path(src, dst, delete=False):
-                    synced.append(f"~/{rel}")
+        # 1. Sync $HOME tracked paths as a single fast bundle (avoids slow FUSE metadata storms)
+        local_bundle = cfg.paths.runtime_dir / HOME_BUNDLE_NAME
+        included = _pack_home_bundle(cfg, local_bundle)
+        if included:
+            drive_bundle = cfg.paths.drive_root / "state" / HOME_BUNDLE_NAME
+            drive_bundle.parent.mkdir(parents=True, exist_ok=True)
+            drive_tmp = drive_bundle.with_suffix(".gz.tmp")
+            shutil.copy2(local_bundle, drive_tmp)
+            drive_tmp.replace(drive_bundle)
+            synced.extend(included)
+        try:
+            if local_bundle.exists():
+                local_bundle.unlink()
+        except OSError:
+            pass
 
         # 2. Sync /workspace -> Drive (respecting .syncignore)
         if cfg.raw["sync"].get("sync_workspace", True) and cfg.paths.workspace_dir.exists():
