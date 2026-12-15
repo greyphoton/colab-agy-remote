@@ -371,6 +371,20 @@ class TestConfigAndSync(unittest.TestCase):
         self.assertNotIn("seed:roysa-vpn.tar.gz", r2["restored"])
         self.assertEqual(target.read_text(encoding="utf-8"), 'title: "Roysa VPN Updated"\n')
 
+    def test_legacy_restore_failure_reports_skipped_item(self) -> None:
+        cfg = load_config(repo_root=REPO_ROOT)
+        cfg.paths.ensure_drive_dirs()
+        (cfg.paths.drive_state_home / ".gemini").mkdir(parents=True, exist_ok=True)
+
+        with mock.patch(
+            "lib.state_sync._sync_single_path",
+            side_effect=subprocess.TimeoutExpired("rsync", 120),
+        ):
+            res = restore_from_drive(cfg)
+
+        self.assertTrue(res["ok"])
+        self.assertIn(".gemini", res.get("skipped", []))
+
 
 if __name__ == "__main__":
     unittest.main()

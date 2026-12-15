@@ -587,6 +587,7 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
     cfg.paths.ensure_drive_dirs()
     restored: list[str] = []
 
+    skipped_items: list[str] = []
     with sync_lock(cfg.paths.sync_lock_file):
         # 1. Restore $HOME tracked paths
         # Prefer single-file bundle (2-4s on Drive FUSE vs minutes for 1000+ loose files)
@@ -613,9 +614,10 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
                         if _sync_single_path(src, dst, delete=False):
                             restored.append(f"~/{rel} ({time.monotonic() - t_item:.1f}s)")
                     except Exception as exc:
+                        skipped_items.append(rel)
                         print(
                             f"      [warn] skipped legacy ~/{rel} after {time.monotonic() - t_item:.1f}s ({exc}); "
-                            "will create fast home_bundle.tar.gz on sync.",
+                            "refusing to overwrite home_bundle.tar.gz until restore succeeds.",
                             flush=True,
                         )
 
@@ -681,6 +683,7 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
         "backend": "drive_mount",
         "restored_at": now_iso,
         "restored": restored,
+        "skipped": skipped_items,
         "drive_root": str(cfg.paths.drive_root),
     }
     update_status(cfg.paths, {"restore": result, "storage": {"backend": "drive_mount", "root": str(cfg.paths.drive_root)}})

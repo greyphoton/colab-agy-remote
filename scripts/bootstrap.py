@@ -241,8 +241,17 @@ def run_bootstrap(
 
     # 8. Start background Auto-Sync daemon & perform initial state sync
     _step(8, total_steps, "Starting Google Drive auto-sync daemon")
-    _start_sync_daemon(cfg)
-    backup_to_drive(cfg, reason="bootstrap-initial")
+    skipped = restore_res.get("skipped") or []
+    if ".gemini" in skipped:
+        print(
+            "      [warn] Skipping bootstrap-initial sync and sync_daemon because restoring ~/.gemini failed "
+            "(prevents overwriting Drive state with an empty ~/.gemini). "
+            "Once resolved, run `colab-sync restore && colab-sync now`.",
+            flush=True,
+        )
+    else:
+        _start_sync_daemon(cfg)
+        backup_to_drive(cfg, reason="bootstrap-initial")
 
     # 9. Post-start hook & summary dashboard
     _step(9, total_steps, "Running post-start hook & printing connection dashboard")
