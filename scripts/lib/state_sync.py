@@ -47,6 +47,7 @@ HOME_SYNC_EXCLUDES = [
     "GPUCache/",
     "crashes/",
     "tmp/",
+    "bin/",
     "builtin/",
     "plugin_bin/",
     "daemon/",
@@ -61,6 +62,7 @@ _HOME_BUNDLE_SKIP_DIRS = {
     "GPUCache",
     "crashes",
     "tmp",
+    "bin",
     "builtin",
     "plugin_bin",
     "daemon",
@@ -177,10 +179,11 @@ def _rsync_dir(
     """Synchronize directory src -> dst using rsync (or Python shutil fallback)."""
     dst.mkdir(parents=True, exist_ok=True)
     if _has_rsync():
-        # Avoid -a (-pgoD) because Google Drive FUSE fails or stalls on perms/owner/group metadata
+        # Avoid -a (-pgoD) and -l (symlinks) because Google Drive FUSE stalls or errors on them
         cmd = [
             "rsync",
-            "-rlt",
+            "-rt",
+            "--no-links",
             "--no-perms",
             "--no-owner",
             "--no-group",
