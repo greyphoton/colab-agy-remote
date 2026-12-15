@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Display live status of the persistent Colab + Antigravity CLI session."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def _is_tmux_alive(name: str) -> bool:
+    if not shutil.which("tmux"):
+        return False
+    return subprocess.run(["tmux", "has-session", "-t", name], capture_output=True).returncode == 0
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def main() -> int:
+    runtime_dir = Path(os.environ.get("COLAB_AGY_RUNTIME_DIR", "/run/colab-agy"))
+    status_file = runtime_dir / "status.json"
+    if not status_file.is_file():
+        print("No active session status found at", status_file)
+        return 1
+
+    data = json.loads(status_file.read_text(encoding="utf-8"))
+    print("=" * 68)
+    print(f"  Session : {data.get('session_name')}  (device: {data.get('device_name')})")
+    print(f"  Started : {data.get('started_at')}")
+    print(f"  GPU     : {data.get('gpu')}")
+    print("=" * 68)
+
+    kr = data.get("keyring", {})
+    print(f"  Keyring : {'READY' if kr.get('ready') else 'inactive'} ({kr.get('dbus') or kr.get('reason', '')})")
+
+    agy = data.get("antigravity", {})
+    rc = agy.get("remote_control", {})
+    tmux_up = _is_tmux_alive(str(rc.get("tmux_session") or "agy-remote"))
+    print(f"  agy CLI : {agy.get('binary', 'n/a')} ({agy.get('version', 'unknown')})")
+    print(f"  tmux    : {'RUNNING' if tmux_up else 'STOPPED'} (session: {rc.get('tmux_session', 'agy-remote')})")
+    print(f"  Web UI  : {rc.get('dashboard_url', 'https://antigravity.google')}")
+
+    sd = data.get("sync_daemon", {})
+    sync_info = data.get("sync", {})
+    daemon_up = _is_pid_alive(sd.get("pid"))
+    print(
+        f"  Sync    : daemon={'RUNNING' if daemon_up else 'STOPPED'} "
+        f"(last sync: {sync_info.get('last_sync_at', 'never')})"
+    )
+
+    remote = data.get("remote", {})
+    print("\n  Remote Endpoints:")
+    ts = remote.get("tailscale", {})
+    if ts.get("connected"):
+        print(f"    Tailscale  : {ts.get('ssh_command')}  ({ts.get('ip')})")
+    cf = remote.get("cloudflare", {})
+    if cf.get("connected"):
+        print(f"    Cloudflare : {cf.get('ssh_command')}")
+    ng = remote.get("ngrok", {})
+    if ng.get("connected"):
+        print(f"    ngrok      : {ng.get('ssh_command')}")
+    wt = remote.get("web_terminal", {})
+    if wt.get("running"):
+        print(f"    Web Term   : {wt.get('url')}  (user={wt.get('username')})")
+
+    print("=" * 68)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

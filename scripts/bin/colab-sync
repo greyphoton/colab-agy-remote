@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Manual Google Drive sync & snapshot CLI for colab-agy-remote."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+
+
+def _add_scripts_path() -> None:
+    repo = os.environ.get("COLAB_AGY_REPO")
+    candidates = []
+    if repo:
+        candidates.append(Path(repo) / "scripts")
+    candidates.append(Path("/content/colab-agy-remote/scripts"))
+    candidates.append(Path(__file__).resolve().parents[1])
+    for c in candidates:
+        if (c / "lib" / "config.py").is_file():
+            sys.path.insert(0, str(c))
+            return
+    raise SystemExit("Error: could not locate colab-agy-remote scripts directory.")
+
+
+_add_scripts_path()
+
+from lib.config import load_config  # noqa: E402
+from lib.state_sync import (  # noqa: E402
+    backup_to_drive,
+    create_snapshot,
+    list_snapshots,
+    restore_from_drive,
+    restore_snapshot,
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="colab-sync", description="Manage Colab <-> Google Drive state sync")
+    parser.add_argument("--config", default=os.environ.get("COLAB_AGY_CONFIG"), help="Path to session.yaml")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("now", help="Sync workspace, ~/.gemini, keyrings, and configs to Drive now")
+    sub.add_parser("restore", help="Restore state from Google Drive into local disk")
+    snap_p = sub.add_parser("snap", help="Create a rolling tar.gz state snapshot on Drive")
+    snap_p.add_argument("label", nargs="?", default="manual", help="Optional snapshot label")
+    sub.add_parser("list-snaps", help="List available Drive snapshots")
+    rest_p = sub.add_parser("restore-snap", help="Restore home state from a snapshot archive")
+    rest_p.add_argument("archive", help="Snapshot filename or full path")
+    sub.add_parser("status", help="Show last sync status JSON")
+
+    args = parser.parse_args()
+    cfg = load_config(config_path=args.config)
+
+    if args.cmd == "now":
+        res = backup_to_drive(cfg, reason="manual")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "restore":
+        res = restore_from_drive(cfg)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "snap":
+        path = create_snapshot(cfg, label=args.label)
+        print(f"Snapshot created: {path}")
+        return 0
+
+    if args.cmd == "list-snaps":
+        snaps = list_snapshots(cfg)
+        if not snaps:
+            print("No snapshots found.")
+            return 0
+        for s in snaps:
+            size_kb = s.stat().st_size / 1024
+            print(f"  {s.name}  ({size_kb:.1f} KB)")
+        return 0
+
+    if args.cmd == "restore-snap":
+        p = Path(args.archive)
+        if not p.is_file():
+            p = cfg.paths.drive_snapshots / args.archive
+        restored = restore_snapshot(cfg, p)
+        print(f"Restored {len(restored)} files from {p.name}")
+        return 0
+
+    if args.cmd == "status":
+        if cfg.paths.status_file.is_file():
+            data = json.loads(cfg.paths.status_file.read_text(encoding="utf-8"))
+            print(json.dumps(data.get("sync", {}), indent=2))
+        else:
+            print("{}")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,12 @@
+# Hardened OpenSSH overrides for Google Colab remote sessions
+PermitRootLogin yes
+PubkeyAuthentication yes
+AllowTcpForwarding yes
+AllowAgentForwarding yes
+GatewayPorts no
+X11Forwarding no
+ClientAliveInterval 30
+ClientAliveCountMax 6
+TCPKeepAlive yes
+UseDNS no
+PrintMotd no

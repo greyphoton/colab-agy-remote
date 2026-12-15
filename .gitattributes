@@ -1,0 +1,10 @@
+# Ensure Linux-compatible LF line endings when cloned on Google Colab
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.sh text eol=lf
+*.py text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.ipynb text eol=lf
+scripts/bin/* text eol=lf

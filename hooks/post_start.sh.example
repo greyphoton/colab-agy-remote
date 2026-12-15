@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Example post-start hook (copy to hooks/post_start.sh and set environment.hooks.post_start in session.yaml)
+# Runs AFTER Antigravity CLI, remote tunnels, and auto-sync daemon are online.
+set -euo pipefail
+
+echo "[post_start] Session ready!"
+# Example: start an extra tmux window or send a webhook notification (Telegram/Discord)
+# curl -s -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+#   -d "chat_id=${TG_CHAT_ID}" -d "text=Colab AGY session is online!" >/dev/null || true

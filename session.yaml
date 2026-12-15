@@ -1,0 +1,163 @@
+# ==============================================================================
+# colab-agy-remote — Persistent Google Colab Session Config for Antigravity CLI
+# ==============================================================================
+# Edit this file and push to your GitHub repo. Every time you open the Colab
+# notebook and click "Run All", your session is restored automatically from
+# this config + your Google Drive persistent state folder.
+
+session:
+  # Friendly name shown in Antigravity Remote Control, Tailscale, and prompts
+  name: "colab-agy-main"
+  # Working directory inside Colab's fast local disk (auto-synced to Drive)
+  workspace_dir: "/workspace"
+  # Folder inside Google Drive (/content/drive/MyDrive/<drive_folder>)
+  drive_folder: "colab-agy-session"
+  # Timezone for logs and shell
+  timezone: "UTC"
+
+# ------------------------------------------------------------------------------
+# Antigravity CLI (`agy`) Settings
+# ------------------------------------------------------------------------------
+antigravity:
+  enabled: true
+  # Official Linux installer URL
+  install_url: "https://antigravity.google/cli/install.sh"
+  # Cache the downloaded `agy` binary in Google Drive for <1s restore on next session
+  cache_binary_on_drive: true
+  # Set true to check/refresh the binary on every new session
+  auto_update: false
+  # Start Antigravity Remote Control automatically inside tmux (`agy-remote`)
+  # Allows connecting from https://antigravity.google (desktop/mobile browser)
+  remote_control:
+    enabled: true
+    device_name: "colab-agy-main"
+  # Default CLI settings merged into ~/.gemini/antigravity-cli/settings.json
+  # (Existing keys edited by you inside Colab are preserved)
+  default_settings:
+    allowNonWorkspaceAccess: true
+    trustedWorkspaces:
+      - "/workspace"
+  # Headless GNOME Keyring + D-Bus so Google OAuth login persists across sessions
+  # (Optionally set KEYRING_PASSWORD in Colab Secrets; empty = auto-unlock)
+  persist_keyring: true
+
+# ------------------------------------------------------------------------------
+# Remote Access / Tunnel Providers
+# ------------------------------------------------------------------------------
+# Enable one or more providers to connect directly via SSH, VS Code / Antigravity
+# IDE Remote-SSH, or browser terminal.
+# Store tokens/keys in Colab Secrets (the key icon in Colab's left sidebar),
+# NEVER hardcode secrets in this file!
+remote:
+  ssh:
+    enabled: true
+    port: 22
+    # Persist /etc/ssh/ssh_host_* in Drive so SSH never warns "HOST ID CHANGED"
+    persist_host_keys: true
+    # If true, allows password login using SSH_PASSWORD secret (or auto-generated
+    # one-time password if SSH_PUBLIC_KEY is not provided).
+    allow_password_auth: true
+
+  # Provider 1 (Best for permanent hostname): Tailscale Userspace + Tailscale SSH
+  # Requires Colab Secret: TAILSCALE_AUTHKEY (use a reusable auth key)
+  tailscale:
+    enabled: true
+    hostname: "colab-agy"
+    enable_tailscale_ssh: true
+    # Persist /var/lib/tailscale/tailscaled.state on Drive to reuse the same node
+    persist_state: true
+
+  # Provider 2 (Zero-account fallback OR custom domain): Cloudflare Tunnel
+  # - Without CLOUDFLARE_TUNNEL_TOKEN: starts a free Quick Tunnel (*.trycloudflare.com)
+  # - With CLOUDFLARE_TUNNEL_TOKEN: connects your permanent Cloudflare Named Tunnel
+  cloudflare:
+    enabled: true
+    # Target for Quick Tunnel: "ssh" (tcp/22) or "ttyd" (web terminal)
+    quick_tunnel_target: "ssh"
+    # Optional custom hostname display hint when using CLOUDFLARE_TUNNEL_TOKEN
+    named_tunnel_hostname: ""
+
+  # Provider 3 (Classic TCP SSH for any SSH client): ngrok
+  # Requires Colab Secret: NGROK_AUTHTOKEN
+  ngrok:
+    enabled: false
+    region: "us"
+
+  # Provider 4 (Zero-client browser terminal attached to tmux/agy): ttyd
+  # Exposed via Cloudflare Quick Tunnel (protected with HTTP Basic Auth).
+  # Set optional Colab Secret TTYD_PASSWORD (auto-generated if omitted).
+  web_terminal:
+    enabled: true
+    port: 7681
+    username: "colab"
+    # Auto-expose ttyd via a separate Cloudflare Quick Tunnel HTTPS URL
+    expose_via_cloudflare: true
+
+# ------------------------------------------------------------------------------
+# Auto-Sync & Snapshots (Local SSD <-> Google Drive)
+# ------------------------------------------------------------------------------
+sync:
+  enabled: true
+  # Periodic background sync interval in seconds (180 = every 3 minutes)
+  interval_seconds: 180
+  # Keep rolling compressed snapshots of critical state (~/.gemini, configs)
+  max_snapshots: 5
+  # Sync /workspace back to Google Drive (excludes patterns in .syncignore)
+  sync_workspace: true
+  # Paths under $HOME to persist across sessions (staged locally, synced via rsync)
+  persist_home_paths:
+    - ".gemini"
+    - ".local/share/keyrings"
+    - ".config/antigravity"
+    - ".config/agy"
+    - ".ssh"
+    - ".gitconfig"
+    - ".bash_history"
+    - ".tmux.conf"
+
+# ------------------------------------------------------------------------------
+# Packages, Tools, Caches & Git Repositories
+# ------------------------------------------------------------------------------
+environment:
+  # Essential Linux packages installed via apt
+  apt_packages:
+    - "tmux"
+    - "rsync"
+    - "openssh-server"
+    - "dbus"
+    - "gnome-keyring"
+    - "libsecret-1-0"
+    - "libsecret-tools"
+    - "jq"
+    - "ripgrep"
+    - "fd-find"
+    - "htop"
+    - "git-lfs"
+
+  # Install `uv` for ultra-fast Python package installs with Drive-cached wheels
+  python:
+    use_uv: true
+    # Cache uv wheels & HuggingFace models on Drive so nothing re-downloads
+    cache_uv_on_drive: true
+    cache_hf_on_drive: true
+    # Extra pip/uv packages to ensure in every session
+    packages: []
+    # Optional path to a requirements.txt inside /workspace or this repo
+    requirements_file: ""
+
+  # Git identity restored automatically if ~/.gitconfig doesn't already exist
+  git:
+    user_name: ""
+    user_email: ""
+    # Repositories to clone into /workspace (if not already present) and optionally pull
+    # Example:
+    #   - url: "https://github.com/your-user/your-project.git"
+    #     dir: "your-project"
+    #     branch: "main"
+    #     auto_pull: false
+    repos: []
+
+  # Optional shell hooks (paths relative to this repo root)
+  hooks:
+    pre_start: ""
+    post_start: ""

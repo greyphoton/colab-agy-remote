@@ -1,0 +1,27 @@
+# Copy the relevant block into your local ~/.ssh/config (Windows: C:\Users\<you>\.ssh\config)
+# Works seamlessly with Terminal SSH, Antigravity IDE Remote-SSH, and VS Code Remote-SSH!
+
+# --- Option A: Tailscale (RECOMMENDED — permanent hostname, never changes!) ---
+Host colab-agy
+    HostName colab-agy
+    User root
+    IdentityFile ~/.ssh/id_ed25519
+    ServerAliveInterval 30
+    ServerAliveCountMax 6
+
+# --- Option B: Cloudflare Named Tunnel (permanent custom domain) ---
+Host colab-agy-cf
+    HostName colab.yourdomain.com
+    User root
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyCommand cloudflared access ssh --hostname %h
+    ServerAliveInterval 30
+    ServerAliveCountMax 6
+
+# --- Option C: Cloudflare Quick Tunnel (wildcard for *.trycloudflare.com) ---
+Host *.trycloudflare.com
+    User root
+    IdentityFile ~/.ssh/id_ed25519
+    ProxyCommand cloudflared access ssh --hostname %h
+    StrictHostKeyChecking accept-new
+    ServerAliveInterval 30

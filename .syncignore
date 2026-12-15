@@ -1,0 +1,25 @@
+# Files/directories excluded when syncing /workspace <-> Google Drive
+# Keep heavy rebuildable caches and temporary files out of Drive sync.
+.venv/
+venv/
+env/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+node_modules/
+.next/
+dist/
+build/
+target/
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store
+.ipynb_checkpoints/
+*.sock
+*.pid
+*.lock

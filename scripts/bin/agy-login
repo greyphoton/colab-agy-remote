@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# First-time interactive Google OAuth login helper for `agy` on headless Colab.
+# Uses copy/paste URL mode, saves tokens to the unlocked Drive-backed keyring,
+# syncs immediately to Google Drive, and restarts `agy-remote` in tmux.
+set -euo pipefail
+
+if [ -f /run/colab-agy/env.sh ]; then
+  # shellcheck disable=SC1091
+  source /run/colab-agy/env.sh
+fi
+
+if ! command -v agy >/dev/null 2>&1; then
+  echo "[agy-login] Error: 'agy' binary not found on PATH." >&2
+  exit 1
+fi
+
+echo "========================================================================"
+echo "  Antigravity CLI (agy) Headless OAuth Sign-In Helper"
+echo "========================================================================"
+echo "  1. Follow the authorization URL printed below in your local browser."
+echo "  2. Once signed in and inside the 'agy' prompt, type /exit to finish."
+echo "  3. Your keyring & ~/.gemini will immediately sync to Google Drive!"
+echo "========================================================================"
+echo ""
+
+export SSH_CONNECTION="${SSH_CONNECTION:-127.0.0.1 1 127.0.0.1 22}"
+cd "${COLAB_AGY_WORKSPACE:-/workspace}"
+
+# Stop background tmux session temporarily so login doesn't contend with it
+tmux kill-session -t agy-remote 2>/dev/null || true
+
+agy || true
+
+echo ""
+echo "[agy-login] Syncing authenticated keyring & ~/.gemini to Google Drive..."
+colab-sync now
+
+echo "[agy-login] Restarting Antigravity Remote Control in tmux ('agy-remote')..."
+python3 - <<'PY'
+import os, sys
+from pathlib import Path
+
+repo = Path(os.environ.get("COLAB_AGY_REPO", "/content/colab-agy-remote"))
+sys.path.insert(0, str(repo / "scripts"))
+from lib.config import load_config
+from lib.agy_manager import start_agy_remote_session
+
+cfg = load_config(config_path=os.environ.get("COLAB_AGY_CONFIG"))
+res = start_agy_remote_session(cfg)
+print("[agy-login] Remote Control status:", res)
+PY
+
+echo "[agy-login] Done! Future Colab sessions will restore this login automatically."

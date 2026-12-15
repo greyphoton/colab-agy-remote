@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Attach to the live Antigravity CLI (`agy`) tmux session (or launch a fresh one).
+set -euo pipefail
+
+if [ -f /run/colab-agy/env.sh ]; then
+  # shellcheck disable=SC1091
+  source /run/colab-agy/env.sh
+fi
+
+SESSION="agy-remote"
+WORKDIR="${COLAB_AGY_WORKSPACE:-/workspace}"
+
+if tmux has-session -t "$SESSION" 2>/dev/null; then
+  exec tmux attach-session -t "$SESSION"
+fi
+
+echo "[agy-attach] Session '$SESSION' not running; starting a new one in $WORKDIR..."
+cd "$WORKDIR"
+exec tmux new-session -s "$SESSION" "bash -lc 'source /run/colab-agy/env.sh 2>/dev/null || true; agy --remote-control; exec bash -l'"

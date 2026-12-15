@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Example pre-start hook (copy to hooks/pre_start.sh and set environment.hooks.pre_start in session.yaml)
+# Runs AFTER Drive state is restored and BEFORE Antigravity CLI and tunnels start.
+set -euo pipefail
+
+echo "[pre_start] Custom pre-start tasks running in $(pwd)..."
+# Example: export custom env vars into /run/colab-agy/env.sh
+# echo 'export MY_CUSTOM_VAR="value"' >> /run/colab-agy/env.sh
