@@ -172,11 +172,22 @@ def _rsync_dir(
     delete: bool = False,
     exclude_file: Path | None = None,
     excludes: list[str] | None = None,
+    timeout_seconds: int = 120,
 ) -> None:
     """Synchronize directory src -> dst using rsync (or Python shutil fallback)."""
     dst.mkdir(parents=True, exist_ok=True)
     if _has_rsync():
-        cmd = ["rsync", "-a", "--no-specials", "--no-devices"]
+        # Avoid -a (-pgoD) because Google Drive FUSE fails or stalls on perms/owner/group metadata
+        cmd = [
+            "rsync",
+            "-rlt",
+            "--no-perms",
+            "--no-owner",
+            "--no-group",
+            "--no-specials",
+            "--no-devices",
+            "--ignore-errors",
+        ]
         if delete:
             cmd.append("--delete")
         if exclude_file and exclude_file.exists():
@@ -184,10 +195,12 @@ def _rsync_dir(
         for pattern in excludes or []:
             cmd.extend(["--exclude", pattern])
         cmd.extend([f"{str(src).rstrip(os.sep)}/", f"{str(dst).rstrip(os.sep)}/"])
-        # rsync exit code 24 = vanished source files (harmless during live session)
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode not in (0, 24):
+        # rsync exit codes: 0=ok, 23=partial transfer (e.g. Drive FUSE glitch), 24=vanished files
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_seconds)
+        if proc.returncode not in (0, 23, 24):
             raise RuntimeError(f"rsync failed ({proc.returncode}): {proc.stderr.strip()}")
+        if proc.returncode == 23:
+            print(f"      [warn] partial rsync on {src.name} (Drive FUSE glitch); continuing...", flush=True)
         return
 
     # Pure-Python fallback (used on Windows unit tests or minimal systems)
@@ -593,8 +606,15 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
                 if src.exists():
                     t_item = time.monotonic()
                     print(f"      -> restoring ~/{rel} (legacy Drive folder)...", flush=True)
-                    if _sync_single_path(src, dst, delete=False):
-                        restored.append(f"~/{rel} ({time.monotonic() - t_item:.1f}s)")
+                    try:
+                        if _sync_single_path(src, dst, delete=False):
+                            restored.append(f"~/{rel} ({time.monotonic() - t_item:.1f}s)")
+                    except Exception as exc:
+                        print(
+                            f"      [warn] skipped legacy ~/{rel} after {time.monotonic() - t_item:.1f}s ({exc}); "
+                            "will create fast home_bundle.tar.gz on sync.",
+                            flush=True,
+                        )
 
         repair_permissions(cfg.paths.home_dir)
 
