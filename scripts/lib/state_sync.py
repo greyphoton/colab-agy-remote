@@ -32,7 +32,9 @@ except ImportError:  # pragma: no cover (Windows)
     fcntl = None
 
 
-# Volatile files under $HOME that should never be copied across sessions
+# Volatile files under $HOME that should never be copied across sessions.
+# NOTE: Do NOT exclude lowercase `cache/` — Antigravity CLI stores
+# `last_conversations.json` and resume DBs in `~/.gemini/antigravity-cli/cache/`.
 HOME_SYNC_EXCLUDES = [
     "*.sock",
     "*.lock",
@@ -41,9 +43,9 @@ HOME_SYNC_EXCLUDES = [
     "SingletonSocket",
     "SingletonCookie",
     "*.log.*",
-    "Cache/",
     "Code Cache/",
     "GPUCache/",
+    "crashes/",
     "tmp/",
 ]
 
@@ -165,7 +167,7 @@ def _rsync_dir(
         return
 
     # Pure-Python fallback (used on Windows unit tests or minimal systems)
-    ignore_patterns = set(excludes or [])
+    ignore_patterns = {p.rstrip("/") for p in (excludes or [])}
     if exclude_file and exclude_file.exists():
         for line in exclude_file.read_text(encoding="utf-8").splitlines():
             stripped = line.strip()

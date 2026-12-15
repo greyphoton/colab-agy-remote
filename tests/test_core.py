@@ -94,11 +94,22 @@ class TestConfigAndSync(unittest.TestCase):
     def test_backup_and_restore_roundtrip_respects_syncignore(self) -> None:
         cfg = load_config(repo_root=REPO_ROOT)
 
-        # Populate $HOME state (~/.gemini, keyring, .gitconfig)
-        (self.home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        # Populate $HOME state (~/.gemini conversations/brain/cache, keyring, .gitconfig)
+        (self.home / ".gemini" / "antigravity-cli" / "cache").mkdir(parents=True)
         (self.home / ".gemini" / "antigravity-cli" / "settings.json").write_text(
             '{"customFlag": true}\n', encoding="utf-8"
         )
+        (self.home / ".gemini" / "antigravity-cli" / "cache" / "last_conversations.json").write_text(
+            '{"/workspace": "conv-123"}\n', encoding="utf-8"
+        )
+        (self.home / ".gemini" / "antigravity" / "conversations").mkdir(parents=True)
+        (self.home / ".gemini" / "antigravity" / "conversations" / "conv-123.pb").write_bytes(b"conv-data")
+        (self.home / ".gemini" / "antigravity" / "brain" / "conv-123").mkdir(parents=True)
+        (self.home / ".gemini" / "antigravity" / "brain" / "conv-123" / "transcript.jsonl").write_text(
+            '{"role":"user","text":"hello"}\n', encoding="utf-8"
+        )
+        (self.home / ".gemini" / "antigravity" / "crashes").mkdir(parents=True)
+        (self.home / ".gemini" / "antigravity" / "crashes" / "dump.dmp").write_bytes(b"ignore")
         (self.home / ".local" / "share" / "keyrings").mkdir(parents=True)
         (self.home / ".local" / "share" / "keyrings" / "login.keyring").write_text(
             "mock-encrypted-keyring-data", encoding="utf-8"
@@ -147,6 +158,23 @@ class TestConfigAndSync(unittest.TestCase):
             "customFlag",
             (self.home / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"),
         )
+        self.assertIn(
+            "conv-123",
+            (self.home / ".gemini" / "antigravity-cli" / "cache" / "last_conversations.json").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertEqual(
+            (self.home / ".gemini" / "antigravity" / "conversations" / "conv-123.pb").read_bytes(),
+            b"conv-data",
+        )
+        self.assertIn(
+            "hello",
+            (self.home / ".gemini" / "antigravity" / "brain" / "conv-123" / "transcript.jsonl").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertFalse((self.home / ".gemini" / "antigravity" / "crashes" / "dump.dmp").exists())
         self.assertEqual(
             (self.workspace / "app.py").read_text(encoding="utf-8"),
             "print('hello colab')\n",
