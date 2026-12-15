@@ -24,6 +24,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "drive_folder": "colab-agy-session",
         "timezone": "UTC",
     },
+    "storage": {
+        "backend": "auto",
+        "rclone": {
+            "remote_name": "gdrive",
+            "remote_folder": "",
+            "mount_personal_drive": False,
+            "mount_point": "/content/my_drive",
+            "transfers": 8,
+        },
+    },
     "antigravity": {
         "enabled": True,
         "install_url": "https://antigravity.google/cli/install.sh",
@@ -164,6 +174,7 @@ class RuntimePaths:
     sync_lock_file: Path
     sync_pid_file: Path
     dbus_socket: Path
+    rclone_config_file: Path
 
     @property
     def drive_state_home(self) -> Path:
@@ -333,6 +344,10 @@ def load_config(
         merged["session"]["drive_folder"] = os.environ["COLAB_AGY_DRIVE_FOLDER"]
     if os.environ.get("COLAB_AGY_WORKSPACE"):
         merged["session"]["workspace_dir"] = os.environ["COLAB_AGY_WORKSPACE"]
+    if os.environ.get("COLAB_AGY_STORAGE_BACKEND"):
+        merged["storage"]["backend"] = os.environ["COLAB_AGY_STORAGE_BACKEND"]
+    if os.environ.get("COLAB_AGY_RCLONE_REMOTE"):
+        merged["storage"]["rclone"]["remote_name"] = os.environ["COLAB_AGY_RCLONE_REMOTE"]
 
     home_dir = Path(os.environ.get("COLAB_AGY_HOME", str(Path.home()))).resolve()
     workspace_dir = Path(merged["session"]["workspace_dir"])
@@ -362,9 +377,23 @@ def load_config(
         sync_lock_file=runtime_dir / "sync.lock",
         sync_pid_file=runtime_dir / "sync_daemon.pid",
         dbus_socket=runtime_dir / "dbus.sock",
+        rclone_config_file=runtime_dir / "rclone.conf",
     )
 
     return SessionConfig(raw=merged, paths=paths, config_path=resolved_cfg_path)
+
+
+def resolve_storage_backend(cfg: SessionConfig) -> str:
+    """Resolve active storage backend: 'rclone' or 'drive_mount'."""
+    configured = str(cfg.raw.get("storage", {}).get("backend", "auto")).strip().lower()
+    if configured == "rclone":
+        return "rclone"
+    if configured == "drive_mount":
+        return "drive_mount"
+    # Auto mode: prefer rclone whenever RCLONE_CONFIG_B64 or runtime rclone.conf is present
+    if get_secret("RCLONE_CONFIG_B64", "").strip() or cfg.paths.rclone_config_file.is_file():
+        return "rclone"
+    return "drive_mount"
 
 
 def update_status(paths: RuntimePaths, patch: dict[str, Any]) -> dict[str, Any]:

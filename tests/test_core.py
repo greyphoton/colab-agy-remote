@@ -18,8 +18,14 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from lib.agy_manager import detect_remote_control_command, merge_agy_settings  # noqa: E402
-from lib.config import load_config  # noqa: E402
+from lib.config import load_config, resolve_storage_backend  # noqa: E402
 from lib.keyring_dbus import parse_keyring_output  # noqa: E402
+from lib.rclone_storage import (  # noqa: E402
+    build_exclude_args,
+    decode_rclone_config,
+    detect_remote_name,
+    write_rclone_config,
+)
 from lib.state_sync import (  # noqa: E402
     backup_to_drive,
     create_snapshot,
@@ -251,6 +257,63 @@ class TestConfigAndSync(unittest.TestCase):
                 else:
                     lines.append(raw_line)
             ast.parse("".join(lines), filename=f"launch_session.ipynb#cell{idx}")
+
+    def test_rclone_config_decode_and_backend_resolution(self) -> None:
+        import base64
+
+        sample_ini = "[my_personal_drive]\ntype = drive\nscope = drive.file\ntoken = {\"access_token\":\"x\"}\n"
+        b64 = base64.b64encode(sample_ini.encode("utf-8")).decode("ascii")
+
+        self.assertEqual(decode_rclone_config(b64), sample_ini)
+        self.assertEqual(decode_rclone_config(sample_ini), sample_ini)
+        self.assertEqual(detect_remote_name(sample_ini, preferred="gdrive"), "my_personal_drive")
+
+        # Without RCLONE_CONFIG_B64, auto mode resolves to drive_mount
+        cfg = load_config(repo_root=REPO_ROOT)
+        self.assertEqual(resolve_storage_backend(cfg), "drive_mount")
+
+        # With RCLONE_CONFIG_B64, auto mode resolves to rclone and writes runtime rclone.conf
+        with mock.patch.dict(os.environ, {"RCLONE_CONFIG_B64": b64}):
+            cfg2 = load_config(repo_root=REPO_ROOT)
+            self.assertEqual(resolve_storage_backend(cfg2), "rclone")
+            info = write_rclone_config(cfg2)
+            self.assertTrue(info["ready"])
+            self.assertEqual(info["remote_name"], "my_personal_drive")
+            self.assertEqual(info["remote_type"], "drive")
+            self.assertTrue(cfg2.paths.rclone_config_file.is_file())
+            self.assertEqual(cfg2.env_exports["RCLONE_CONFIG"], str(cfg2.paths.rclone_config_file))
+
+    def test_rclone_exclude_args_and_mocked_sync(self) -> None:
+        import base64
+
+        args = build_exclude_args(
+            exclude_file=REPO_ROOT / ".syncignore",
+            excludes=["*.sock"],
+        )
+        self.assertIn("--exclude", args)
+        self.assertIn("node_modules/**", args)
+        self.assertIn("**/.venv/**", args)
+        self.assertIn("*.sock", args)
+
+        sample_ini = "[gdrive]\ntype = drive\nscope = drive\n"
+        b64 = base64.b64encode(sample_ini.encode("utf-8")).decode("ascii")
+        (self.workspace / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+        (self.home / ".gitconfig").write_text("[user]\n\tname = Grey\n", encoding="utf-8")
+
+        ok_proc = subprocess.CompletedProcess(args=["rclone"], returncode=0, stdout="state/\n", stderr="")
+        with mock.patch.dict(os.environ, {"RCLONE_CONFIG_B64": b64}):
+            cfg = load_config(repo_root=REPO_ROOT)
+            with mock.patch("lib.rclone_storage.shutil.which", return_value="/usr/bin/rclone"), mock.patch(
+                "lib.rclone_storage.subprocess.run", return_value=ok_proc
+            ) as mocked_run:
+                b_res = backup_to_drive(cfg, reason="unit-rclone")
+                self.assertTrue(b_res["ok"])
+                self.assertEqual(b_res["backend"], "rclone")
+                self.assertTrue(mocked_run.called)
+
+                r_res = restore_from_drive(cfg)
+                self.assertTrue(r_res["ok"])
+                self.assertEqual(r_res["backend"], "rclone")
 
 
 if __name__ == "__main__":

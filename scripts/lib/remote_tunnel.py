@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from .config import SessionConfig, get_secret, update_status
+from .state_sync import fetch_cached_binary, store_cached_binary
 
 TRYCLOUDFLARE_RE = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
 
@@ -39,15 +40,8 @@ def _download_cached_binary(
     if target.is_file():
         return target
 
-    cached = cfg.paths.drive_cache_bin / name
-    if cached.is_file():
-        try:
-            shutil.copy2(cached, target)
-            if os.name == "posix":
-                os.chmod(target, 0o755)
-            return target
-        except OSError:
-            pass
+    if fetch_cached_binary(cfg, name, target):
+        return target
 
     try:
         tmp = cfg.paths.runtime_dir / f"{name}.dl"
@@ -62,11 +56,7 @@ def _download_cached_binary(
         shutil.move(str(tmp), str(target))
         if os.name == "posix":
             os.chmod(target, 0o755)
-        if cfg.paths.drive_cache_bin.exists():
-            try:
-                shutil.copy2(target, cached)
-            except OSError:
-                pass
+        store_cached_binary(cfg, name, target)
         return target
     except Exception:
         return None

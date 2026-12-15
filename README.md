@@ -46,6 +46,7 @@
 
 | نام Secret | الزامی؟ | کاربرد |
 |---|---|---|
+| `RCLONE_CONFIG_B64` | برای اکانت جداگانه | اتصال مستقیم به **Google Drive شخصی شما** حتی وقتی Colab روی اکانت Pro دیگری اجرا می‌شود (تولید با `.\local\setup_rclone.ps1`) |
 | `SSH_PUBLIC_KEY` | توصیه‌شده | کلید عمومی سیستم خودتان (`~/.ssh/id_ed25519.pub`) برای SSH و Remote-SSH بدون پسورد |
 | `TAILSCALE_AUTHKEY` | توصیه‌شده | کلید Reusable از [Tailscale Keys](https://login.tailscale.com/admin/settings/keys) برای هاست‌نیم **ثابت** `colab-agy` در تمام سشن‌ها |
 | `CLOUDFLARE_TUNNEL_TOKEN` | اختیاری | اگر می‌خواهید دامنه ثابت Cloudflare داشته باشید (بدون این توکن، Quick Tunnel رایگان بالا می‌آید) |
@@ -56,7 +57,30 @@
 | `NGROK_AUTHTOKEN` | اختیاری | در صورت فعال کردن `remote.ngrok.enabled: true` |
 | `GEMINI_API_KEY` یا `ANTIGRAVITY_API_KEY` | اختیاری | در صورت استفاده از احراز هویت با API Key |
 
-### ۳. اولین لاگین به Antigravity CLI (`agy`)
+### ۳. اجرای Colab روی اکانت Pro دیگر و اتصال به Google Drive شخصی شما
+
+چون `drive.mount()` در Colab فقط Drive همان اکانتی را که نوت‌بوک روی آن باز است مانت می‌کند، این پروژه **هر دو روش رسمی** اتصال به Google Drive شخصی شما را به صورت بومی پشتیبانی می‌کند:
+
+#### روش الف (توصیه‌شده): اتصال مستقیم با `rclone` (بدون مانت Drive اکانت Pro)
+1. یک بار روی ویندوز خودتان اجرا کنید (مرورگر باز می‌شود — با **اکانت شخصی خودتان** لاگین کنید):
+   ```powershell
+   # حالت استاندارد (دسترسی کامل به Drive شما برای دیدن/آپلود فایل‌ها در وب):
+   .\local\setup_rclone.ps1
+
+   # یا حالت ایزوله (اگر اکانت Pro مشترک است — توکن فقط به فایل‌های ساخته‌شده توسط rclone دسترسی دارد و بقیه Drive شما را نمی‌بیند):
+   .\local\setup_rclone.ps1 -IsolatedScope
+   ```
+2. مقدار `RCLONE_CONFIG_B64` به صورت خودکار در کلیپ‌بورد کپی می‌شود. آن را در بخش **Secrets** (کلید 🔑) در Colabِ اکانت Pro با نام `RCLONE_CONFIG_B64` وارد کنید و تیک **Notebook access** را بزنید.
+3. تمام! از این به بعد نوت‌بوک اصلاً سراغ Drive اکانت Pro نمی‌رود و مستقیم با Google Drive خودتان سینک می‌شود. *(اگر می‌خواهید کل Drive شخصی شما روی `/content/my_drive` هم مانت شود، در [session.yaml](session.yaml) گزینه `storage.rclone.mount_personal_drive: true` را فعال کنید.)*
+
+#### روش ب (سریع و بدون نصب `rclone`): پوشه اشتراکی + Shortcut
+1. در Google Drive **شخصی خودتان** پوشه‌ای به نام `colab-agy-session` بسازید و آن را با اکانت Colab Pro به صورت **Editor** شیر کنید.
+2. در Google Drive **اکانت Pro** وارد بخش **Shared with me** شوید، روی `colab-agy-session` راست‌کلیک کنید و **Organize -> Add shortcut** بزنید و داخل **My Drive** قرار دهید.
+3. در Colab بدون تنظیم `RCLONE_CONFIG_B64` نوت‌بوک را اجرا کنید تا مستقیم داخل همان پوشه شیرشده ذخیره شود.
+
+---
+
+### ۴. اولین لاگین به Antigravity CLI (`agy`)
 در **اولین سشن**، بعد از اتمام Run All:
 1. از طریق **Web Terminal** (لینک چاپ‌شده در داشبورد خروجی) یا **SSH** وارد سشن شوید.
 2. دستور زیر را اجرا کنید:

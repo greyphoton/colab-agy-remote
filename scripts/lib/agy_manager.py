@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import SessionConfig, get_secret, update_status
+from .state_sync import fetch_cached_binary, store_cached_binary
 
 AUTH_URL_RE = re.compile(r"https://accounts\.google\.com/\S+|https://antigravity\.google/\S+")
 TMUX_SESSION_NAME = "agy-remote"
@@ -38,16 +39,12 @@ def install_or_restore_agy(cfg: SessionConfig) -> dict[str, object]:
     local_bin = cfg.paths.home_dir / ".local" / "bin"
     local_bin.mkdir(parents=True, exist_ok=True)
     target_bin = local_bin / "agy"
-    cached_bin = cfg.paths.drive_cache_bin / "agy"
 
     source = "existing"
     if not agy_cfg.get("auto_update", False):
         if target_bin.is_file():
             source = "local"
-        elif agy_cfg.get("cache_binary_on_drive", True) and cached_bin.is_file():
-            shutil.copy2(cached_bin, target_bin)
-            if os.name == "posix":
-                os.chmod(target_bin, 0o755)
+        elif agy_cfg.get("cache_binary_on_drive", True) and fetch_cached_binary(cfg, "agy", target_bin):
             source = "drive-cache"
 
     if not target_bin.is_file() or agy_cfg.get("auto_update", False):
@@ -70,12 +67,8 @@ def install_or_restore_agy(cfg: SessionConfig) -> dict[str, object]:
         source = "official-installer"
 
     resolved = find_agy_binary(cfg.paths.home_dir)
-    if resolved and agy_cfg.get("cache_binary_on_drive", True) and cfg.paths.drive_cache_bin.exists():
-        try:
-            if not cached_bin.exists() or source == "official-installer":
-                shutil.copy2(resolved, cached_bin)
-        except OSError:
-            pass
+    if resolved and agy_cfg.get("cache_binary_on_drive", True) and source == "official-installer":
+        store_cached_binary(cfg, "agy", resolved)
 
     version = ""
     if resolved:

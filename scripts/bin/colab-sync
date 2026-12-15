@@ -74,8 +74,11 @@ def main() -> int:
             print("No snapshots found.")
             return 0
         for s in snaps:
-            size_kb = s.stat().st_size / 1024
-            print(f"  {s.name}  ({size_kb:.1f} KB)")
+            if s.is_file():
+                size_kb = s.stat().st_size / 1024
+                print(f"  {s.name}  ({size_kb:.1f} KB)")
+            else:
+                print(f"  {s.name}  (remote rclone)")
         return 0
 
     if args.cmd == "restore-snap":

@@ -22,7 +22,7 @@ from lib.agy_manager import (  # noqa: E402
     merge_agy_settings,
     start_agy_remote_session,
 )
-from lib.config import SessionConfig, load_config, update_status  # noqa: E402
+from lib.config import SessionConfig, load_config, resolve_storage_backend, update_status  # noqa: E402
 from lib.env_setup import (  # noqa: E402
     install_apt_packages,
     run_hook,
@@ -31,8 +31,9 @@ from lib.env_setup import (  # noqa: E402
     setup_git_and_repos,
 )
 from lib.keyring_dbus import setup_headless_keyring  # noqa: E402
+from lib.rclone_storage import mount_personal_drive_if_enabled, rclone_remote_root  # noqa: E402
 from lib.remote_tunnel import start_all_remote_providers  # noqa: E402
-from lib.state_sync import backup_to_drive, drive_is_available, restore_from_drive  # noqa: E402
+from lib.state_sync import backup_to_drive, restore_from_drive, storage_is_available  # noqa: E402
 
 
 def _banner(title: str) -> None:
@@ -59,8 +60,8 @@ def _detect_gpu() -> str:
 def _start_sync_daemon(cfg: SessionConfig) -> dict[str, object]:
     if not cfg.raw["sync"].get("enabled", True):
         return {"started": False, "reason": "disabled in config"}
-    if not drive_is_available(cfg):
-        return {"started": False, "reason": "Google Drive not mounted"}
+    if not storage_is_available(cfg):
+        return {"started": False, "reason": "Persistent storage not available"}
 
     # Stop any previous daemon started in the same Colab runtime
     if cfg.paths.sync_pid_file.is_file():
@@ -103,7 +104,9 @@ def _print_dashboard(
     print(f"  Device Name    : {cfg.device_name}")
     print(f"  Hardware       : {gpu_info}")
     print(f"  Workspace      : {cfg.paths.workspace_dir}")
-    print(f"  Drive Backup   : {cfg.paths.drive_root} ({'connected' if restore_res.get('ok') else 'NOT mounted'})")
+    backend = resolve_storage_backend(cfg)
+    storage_target = rclone_remote_root(cfg) if backend == "rclone" else str(cfg.paths.drive_root)
+    print(f"  Storage Backend: {backend} -> {storage_target} ({'connected' if restore_res.get('ok') else 'NOT connected'})")
     print(f"  Keyring Persist: {'ACTIVE (OAuth auto-restores)' if keyring_res.get('ready') else 'inactive (use API key or re-login)'}")
 
     print("\n--- 1. Antigravity CLI (`agy`) & Remote Control ---")
@@ -175,12 +178,13 @@ def run_bootstrap(
     cfg.add_env_export("TZ", tz)
 
     if dry_run:
+        backend = resolve_storage_backend(cfg)
         print(f"[dry-run] Config loaded: {cfg.config_path}")
         print(f"[dry-run] Session: {cfg.session_name} | Device: {cfg.device_name}")
         print(f"[dry-run] Workspace: {cfg.paths.workspace_dir}")
-        print(f"[dry-run] Drive root: {cfg.paths.drive_root} (available={drive_is_available(cfg)})")
+        print(f"[dry-run] Storage backend: {backend} | Drive root: {cfg.paths.drive_root}")
         cfg.write_env_file()
-        update_status(cfg.paths, {"dry_run": True, "session_name": cfg.session_name})
+        update_status(cfg.paths, {"dry_run": True, "session_name": cfg.session_name, "storage": {"backend": backend}})
         return 0
 
     total_steps = 9
@@ -199,9 +203,12 @@ def run_bootstrap(
         },
     )
 
-    # 2. Restore state from Google Drive
-    _step(2, total_steps, "Restoring persisted state & workspace from Google Drive")
+    # 2. Restore state from Google Drive (via rclone personal Drive or Colab drive_mount)
+    backend = resolve_storage_backend(cfg)
+    _step(2, total_steps, f"Restoring persisted state & workspace ({backend})")
     restore_res = restore_from_drive(cfg)
+    if backend == "rclone":
+        mount_personal_drive_if_enabled(cfg)
     print(f"      Restored: {restore_res.get('restored') or 'fresh session'}", flush=True)
 
     # 3. System packages, uv, Python deps, Git repos, CLI helpers

@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 from .config import SessionConfig, get_secret, update_status
+from .state_sync import fetch_cached_binary, store_cached_binary
 
 
 def _is_apt_installed(pkg: str) -> bool:
@@ -63,12 +64,8 @@ def setup_caches_and_uv(cfg: SessionConfig) -> dict[str, object]:
 
     uv_path = shutil.which("uv")
     if py_cfg.get("use_uv", True) and not uv_path:
-        cached_uv = cfg.paths.drive_cache_bin / "uv"
         target_uv = local_bin / "uv"
-        if cached_uv.is_file():
-            shutil.copy2(cached_uv, target_uv)
-            if os.name == "posix":
-                os.chmod(target_uv, 0o755)
+        if fetch_cached_binary(cfg, "uv", target_uv):
             uv_path = str(target_uv)
         elif shutil.which("curl"):
             proc = subprocess.run(
@@ -78,11 +75,7 @@ def setup_caches_and_uv(cfg: SessionConfig) -> dict[str, object]:
             )
             if proc.returncode == 0 and target_uv.is_file():
                 uv_path = str(target_uv)
-                if cfg.paths.drive_cache_bin.exists():
-                    try:
-                        shutil.copy2(target_uv, cached_uv)
-                    except OSError:
-                        pass
+                store_cached_binary(cfg, "uv", target_uv)
 
     result["uv_installed"] = bool(uv_path)
 

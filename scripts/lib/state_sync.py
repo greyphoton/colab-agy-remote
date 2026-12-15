@@ -1,4 +1,4 @@
-"""Fast local-staging <-> Google Drive synchronization, locking, and snapshots."""
+"""Fast local-staging <-> Google Drive synchronization (drive_mount & rclone backends)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from .config import SessionConfig, update_status
+from .config import SessionConfig, resolve_storage_backend, update_status
+from .rclone_storage import (
+    ensure_rclone_installed,
+    rclone_copy_down,
+    rclone_delete_file,
+    rclone_list_files,
+    rclone_path_exists,
+    rclone_remote_root,
+    rclone_sync_up,
+    write_rclone_config,
+)
 
 try:
     import fcntl  # type: ignore
@@ -64,9 +74,65 @@ def sync_lock(lock_file: Path, timeout_seconds: float = 30.0) -> Iterator[None]:
         fh.close()
 
 
-def drive_is_available(cfg: SessionConfig) -> bool:
-    """Return True if the Google Drive mount or configured drive root exists."""
+def _prepare_rclone(cfg: SessionConfig) -> bool:
+    """Ensure rclone config exists and binary is available."""
+    rc_info = write_rclone_config(cfg)
+    if not rc_info.get("ready"):
+        return False
+    return bool(ensure_rclone_installed())
+
+
+def storage_is_available(cfg: SessionConfig) -> bool:
+    """Return True if the active storage backend (drive_mount or rclone) is ready."""
+    backend = resolve_storage_backend(cfg)
+    if backend == "rclone":
+        return _prepare_rclone(cfg)
     return cfg.paths.drive_mount.exists() or cfg.paths.drive_root.exists()
+
+
+def drive_is_available(cfg: SessionConfig) -> bool:
+    """Backward-compatible alias for storage_is_available."""
+    return storage_is_available(cfg)
+
+
+def fetch_cached_binary(cfg: SessionConfig, name: str, dest: Path) -> bool:
+    """Restore a cached Linux binary from Drive (supports both drive_mount & rclone)."""
+    backend = resolve_storage_backend(cfg)
+    if backend == "rclone":
+        if not cfg.paths.rclone_config_file.is_file() or not shutil.which("rclone"):
+            return False
+        ok = rclone_copy_down(cfg, f"cache/bin/{name}", dest, is_file=True)
+        if ok and dest.is_file() and os.name == "posix":
+            os.chmod(dest, 0o755)
+        return ok and dest.is_file()
+
+    cached = cfg.paths.drive_cache_bin / name
+    if cached.is_file():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cached, dest)
+        if os.name == "posix":
+            os.chmod(dest, 0o755)
+        return True
+    return False
+
+
+def store_cached_binary(cfg: SessionConfig, name: str, src: Path) -> bool:
+    """Cache a binary to Drive (supports both drive_mount & rclone)."""
+    if not src.is_file():
+        return False
+    backend = resolve_storage_backend(cfg)
+    if backend == "rclone":
+        if not cfg.paths.rclone_config_file.is_file() or not shutil.which("rclone"):
+            return False
+        return rclone_sync_up(cfg, src, f"cache/bin/{name}")
+
+    if cfg.paths.drive_cache_bin.exists():
+        try:
+            shutil.copy2(src, cfg.paths.drive_cache_bin / name)
+            return True
+        except OSError:
+            return False
+    return False
 
 
 def _has_rsync() -> bool:
@@ -144,7 +210,7 @@ def _sync_single_path(src: Path, dst: Path, *, delete: bool = False) -> bool:
 
 
 def repair_permissions(home_dir: Path) -> None:
-    """Restore strict POSIX permissions lost on Google Drive FUSE storage."""
+    """Restore strict POSIX permissions lost on Google Drive FUSE or API transfers."""
     if os.name != "posix":
         return
 
@@ -172,10 +238,190 @@ def repair_permissions(home_dir: Path) -> None:
             pass
 
 
+def _restore_via_rclone(cfg: SessionConfig) -> dict[str, object]:
+    if not _prepare_rclone(cfg):
+        return {
+            "ok": False,
+            "backend": "rclone",
+            "reason": "rclone binary or RCLONE_CONFIG_B64 secret unavailable",
+            "restored": [],
+        }
+
+    cfg.paths.ensure_runtime_dirs()
+    restored: list[str] = []
+
+    with sync_lock(cfg.paths.sync_lock_file):
+        # 1. Restore $HOME tracked state in one fast parallel copy
+        if rclone_path_exists(cfg, "state/home"):
+            if rclone_copy_down(
+                cfg,
+                "state/home",
+                cfg.paths.home_dir,
+                excludes=HOME_SYNC_EXCLUDES,
+            ):
+                restored.append("~/ (rclone state/home)")
+
+        repair_permissions(cfg.paths.home_dir)
+
+        # 2. Restore /workspace
+        if cfg.raw["sync"].get("sync_workspace", True) and rclone_path_exists(cfg, "workspace"):
+            syncignore = cfg.paths.repo_root / ".syncignore"
+            if rclone_copy_down(
+                cfg,
+                "workspace",
+                cfg.paths.workspace_dir,
+                exclude_file=syncignore,
+            ):
+                restored.append(str(cfg.paths.workspace_dir))
+
+        # 3. Restore SSH host keys
+        if cfg.raw["remote"]["ssh"].get("persist_host_keys", True) and rclone_path_exists(
+            cfg, "state/ssh_host_keys"
+        ):
+            etc_ssh = Path("/etc/ssh")
+            if etc_ssh.is_dir() and os.access(etc_ssh, os.W_OK):
+                staging = cfg.paths.runtime_dir / "ssh_host_keys_tmp"
+                if staging.exists():
+                    shutil.rmtree(staging)
+                if rclone_copy_down(cfg, "state/ssh_host_keys", staging):
+                    copied = 0
+                    for key_file in staging.glob("ssh_host_*"):
+                        if key_file.is_file():
+                            target = etc_ssh / key_file.name
+                            shutil.copy2(key_file, target)
+                            os.chmod(target, 0o644 if key_file.name.endswith(".pub") else 0o600)
+                            copied += 1
+                    if copied:
+                        restored.append(f"/etc/ssh ({copied} host keys)")
+                shutil.rmtree(staging, ignore_errors=True)
+
+        # 4. Restore Tailscale state
+        if cfg.raw["remote"]["tailscale"].get("persist_state", True):
+            ts_target = Path("/var/lib/tailscale/tailscaled.state")
+            try:
+                ts_target.parent.mkdir(parents=True, exist_ok=True)
+                if rclone_copy_down(
+                    cfg, "state/tailscale/tailscaled.state", ts_target, is_file=True
+                ) and ts_target.is_file():
+                    if os.name == "posix":
+                        os.chmod(ts_target, 0o600)
+                    restored.append("tailscaled.state")
+            except OSError:
+                pass
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    result = {
+        "ok": True,
+        "backend": "rclone",
+        "restored_at": now_iso,
+        "restored": restored,
+        "remote_root": rclone_remote_root(cfg),
+    }
+    update_status(cfg.paths, {"restore": result, "storage": {"backend": "rclone", "root": rclone_remote_root(cfg)}})
+    return result
+
+
+def _backup_via_rclone(cfg: SessionConfig, *, reason: str) -> dict[str, object]:
+    if not _prepare_rclone(cfg):
+        return {
+            "ok": False,
+            "backend": "rclone",
+            "reason": "rclone binary or RCLONE_CONFIG_B64 secret unavailable",
+            "synced": [],
+        }
+
+    cfg.paths.ensure_runtime_dirs()
+    synced: list[str] = []
+
+    with sync_lock(cfg.paths.sync_lock_file):
+        # 1. Sync $HOME tracked paths
+        for rel in cfg.raw["sync"].get("persist_home_paths", []):
+            src = cfg.paths.home_dir / rel
+            if src.exists():
+                if rclone_sync_up(
+                    cfg,
+                    src,
+                    f"state/home/{rel}",
+                    delete=False,
+                    excludes=HOME_SYNC_EXCLUDES,
+                ):
+                    synced.append(f"~/{rel}")
+
+        # 2. Sync /workspace -> personal Drive (respecting .syncignore)
+        if cfg.raw["sync"].get("sync_workspace", True) and cfg.paths.workspace_dir.exists():
+            syncignore = cfg.paths.repo_root / ".syncignore"
+            if rclone_sync_up(
+                cfg,
+                cfg.paths.workspace_dir,
+                "workspace",
+                delete=True,
+                exclude_file=syncignore,
+            ):
+                synced.append(str(cfg.paths.workspace_dir))
+
+        # 3. Backup SSH host keys
+        if cfg.raw["remote"]["ssh"].get("persist_host_keys", True):
+            etc_ssh = Path("/etc/ssh")
+            if etc_ssh.is_dir():
+                keys = [k for k in etc_ssh.glob("ssh_host_*") if k.is_file()]
+                if keys:
+                    staging = cfg.paths.runtime_dir / "ssh_host_keys_up"
+                    shutil.rmtree(staging, ignore_errors=True)
+                    staging.mkdir(parents=True, exist_ok=True)
+                    for k in keys:
+                        try:
+                            shutil.copy2(k, staging / k.name)
+                        except OSError:
+                            pass
+                    if rclone_sync_up(cfg, staging, "state/ssh_host_keys"):
+                        synced.append("ssh_host_keys")
+                    shutil.rmtree(staging, ignore_errors=True)
+
+        # 4. Backup Tailscale state
+        if cfg.raw["remote"]["tailscale"].get("persist_state", True):
+            ts_state = Path("/var/lib/tailscale/tailscaled.state")
+            if ts_state.is_file():
+                if rclone_sync_up(cfg, ts_state, "state/tailscale/tailscaled.state"):
+                    synced.append("tailscaled.state")
+
+        # 5. Upload metadata file
+        now_iso = datetime.now(timezone.utc).isoformat()
+        meta_local = cfg.paths.runtime_dir / "last_session.json"
+        meta = {
+            "session_name": cfg.session_name,
+            "hostname": socket.gethostname(),
+            "backend": "rclone",
+            "last_sync_at": now_iso,
+            "reason": reason,
+            "synced_items": synced,
+        }
+        meta_local.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        rclone_sync_up(cfg, meta_local, "metadata/last_session.json")
+
+    result = {
+        "ok": True,
+        "backend": "rclone",
+        "last_sync_at": now_iso,
+        "reason": reason,
+        "synced": synced,
+        "remote_root": rclone_remote_root(cfg),
+    }
+    update_status(cfg.paths, {"sync": result})
+    return result
+
+
 def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
     """Restore persisted $HOME state, SSH host keys, Tailscale state, and /workspace."""
-    if not drive_is_available(cfg):
-        return {"ok": False, "reason": "Google Drive is not mounted", "restored": []}
+    if resolve_storage_backend(cfg) == "rclone":
+        return _restore_via_rclone(cfg)
+
+    if not storage_is_available(cfg):
+        return {
+            "ok": False,
+            "backend": "drive_mount",
+            "reason": "Google Drive is not mounted",
+            "restored": [],
+        }
 
     cfg.paths.ensure_runtime_dirs()
     cfg.paths.ensure_drive_dirs()
@@ -242,18 +488,27 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
     now_iso = datetime.now(timezone.utc).isoformat()
     result = {
         "ok": True,
+        "backend": "drive_mount",
         "restored_at": now_iso,
         "restored": restored,
         "drive_root": str(cfg.paths.drive_root),
     }
-    update_status(cfg.paths, {"restore": result})
+    update_status(cfg.paths, {"restore": result, "storage": {"backend": "drive_mount", "root": str(cfg.paths.drive_root)}})
     return result
 
 
 def backup_to_drive(cfg: SessionConfig, *, reason: str = "periodic") -> dict[str, object]:
     """Sync local $HOME state, SSH host keys, Tailscale state, and /workspace to Drive."""
-    if not drive_is_available(cfg):
-        return {"ok": False, "reason": "Google Drive is not mounted", "synced": []}
+    if resolve_storage_backend(cfg) == "rclone":
+        return _backup_via_rclone(cfg, reason=reason)
+
+    if not storage_is_available(cfg):
+        return {
+            "ok": False,
+            "backend": "drive_mount",
+            "reason": "Google Drive is not mounted",
+            "synced": [],
+        }
 
     cfg.paths.ensure_runtime_dirs()
     cfg.paths.ensure_drive_dirs()
@@ -316,6 +571,7 @@ def backup_to_drive(cfg: SessionConfig, *, reason: str = "periodic") -> dict[str
         meta = {
             "session_name": cfg.session_name,
             "hostname": socket.gethostname(),
+            "backend": "drive_mount",
             "last_sync_at": now_iso,
             "reason": reason,
             "sync_count": prev_count + 1,
@@ -325,6 +581,7 @@ def backup_to_drive(cfg: SessionConfig, *, reason: str = "periodic") -> dict[str
 
     result = {
         "ok": True,
+        "backend": "drive_mount",
         "last_sync_at": now_iso,
         "reason": reason,
         "synced": synced,
@@ -333,31 +590,51 @@ def backup_to_drive(cfg: SessionConfig, *, reason: str = "periodic") -> dict[str
     return result
 
 
-def create_snapshot(cfg: SessionConfig, label: str = "manual") -> Path:
-    """Create a rolling compressed archive of critical state (~/.gemini, keyrings, config)."""
-    if not drive_is_available(cfg):
-        raise RuntimeError("Google Drive is not mounted; cannot create snapshot.")
-
-    cfg.paths.ensure_drive_dirs()
+def _build_snapshot_tar(cfg: SessionConfig, target_dir: Path, label: str) -> Path:
+    target_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in label)[:24]
-    archive_path = cfg.paths.drive_snapshots / f"state-{stamp}-{safe_label}.tar.gz"
+    archive_path = target_dir / f"state-{stamp}-{safe_label}.tar.gz"
     counter = 1
     while archive_path.exists():
-        archive_path = cfg.paths.drive_snapshots / f"state-{stamp}-{counter:02d}-{safe_label}.tar.gz"
+        archive_path = target_dir / f"state-{stamp}-{counter:02d}-{safe_label}.tar.gz"
         counter += 1
 
-    with sync_lock(cfg.paths.sync_lock_file):
-        with tarfile.open(archive_path, "w:gz") as tar:
-            for rel in cfg.raw["sync"].get("persist_home_paths", []):
-                src = cfg.paths.home_dir / rel
-                if src.exists():
-                    tar.add(src, arcname=f"home/{rel}")
-            if cfg.config_path.exists():
-                tar.add(cfg.config_path, arcname="session.yaml")
+    with tarfile.open(archive_path, "w:gz") as tar:
+        for rel in cfg.raw["sync"].get("persist_home_paths", []):
+            src = cfg.paths.home_dir / rel
+            if src.exists():
+                tar.add(src, arcname=f"home/{rel}")
+        if cfg.config_path.exists():
+            tar.add(cfg.config_path, arcname="session.yaml")
+    return archive_path
 
-        # Prune oldest snapshots beyond max_snapshots
-        max_keep = max(1, int(cfg.raw["sync"].get("max_snapshots", 5)))
+
+def create_snapshot(cfg: SessionConfig, label: str = "manual") -> Path:
+    """Create a rolling compressed archive of critical state (~/.gemini, keyrings, config)."""
+    if not storage_is_available(cfg):
+        raise RuntimeError("Persistent storage is not available; cannot create snapshot.")
+
+    max_keep = max(1, int(cfg.raw["sync"].get("max_snapshots", 5)))
+    backend = resolve_storage_backend(cfg)
+
+    if backend == "rclone":
+        local_dir = cfg.paths.runtime_dir / "snapshots"
+        with sync_lock(cfg.paths.sync_lock_file):
+            archive_path = _build_snapshot_tar(cfg, local_dir, label)
+            ok = rclone_sync_up(cfg, archive_path, f"snapshots/{archive_path.name}")
+            if not ok:
+                raise RuntimeError("Failed to upload snapshot via rclone.")
+            remote_snaps = sorted(
+                f for f in rclone_list_files(cfg, "snapshots") if f.startswith("state-") and f.endswith(".tar.gz")
+            )
+            for old in remote_snaps[:-max_keep]:
+                rclone_delete_file(cfg, f"snapshots/{old}")
+        return archive_path
+
+    cfg.paths.ensure_drive_dirs()
+    with sync_lock(cfg.paths.sync_lock_file):
+        archive_path = _build_snapshot_tar(cfg, cfg.paths.drive_snapshots, label)
         existing = sorted(cfg.paths.drive_snapshots.glob("state-*.tar.gz"))
         for old in existing[:-max_keep]:
             try:
@@ -370,21 +647,39 @@ def create_snapshot(cfg: SessionConfig, label: str = "manual") -> Path:
 
 def list_snapshots(cfg: SessionConfig) -> list[Path]:
     """Return available snapshots sorted newest first."""
+    if resolve_storage_backend(cfg) == "rclone":
+        if not _prepare_rclone(cfg):
+            return []
+        names = sorted(
+            (f for f in rclone_list_files(cfg, "snapshots") if f.startswith("state-") and f.endswith(".tar.gz")),
+            reverse=True,
+        )
+        return [Path(n) for n in names]
+
     if not cfg.paths.drive_snapshots.exists():
         return []
     return sorted(cfg.paths.drive_snapshots.glob("state-*.tar.gz"), reverse=True)
 
 
 def restore_snapshot(cfg: SessionConfig, archive_path: Path) -> list[str]:
-    """Restore home state files safely from a snapshot archive."""
-    if not archive_path.is_file():
+    """Restore home state files safely from a local or rclone snapshot archive."""
+    resolved_archive = archive_path
+    temp_downloaded: Path | None = None
+
+    if not resolved_archive.is_file() and resolve_storage_backend(cfg) == "rclone":
+        if _prepare_rclone(cfg):
+            temp_downloaded = cfg.paths.runtime_dir / "snapshots" / archive_path.name
+            if rclone_copy_down(cfg, f"snapshots/{archive_path.name}", temp_downloaded, is_file=True):
+                resolved_archive = temp_downloaded
+
+    if not resolved_archive.is_file():
         raise FileNotFoundError(f"Snapshot not found: {archive_path}")
 
     restored: list[str] = []
     home_resolved = cfg.paths.home_dir.resolve()
 
     with sync_lock(cfg.paths.sync_lock_file):
-        with tarfile.open(archive_path, "r:gz") as tar:
+        with tarfile.open(resolved_archive, "r:gz") as tar:
             for member in tar.getmembers():
                 if not member.name.startswith("home/"):
                     continue
@@ -404,5 +699,11 @@ def restore_snapshot(cfg: SessionConfig, archive_path: Path) -> list[str]:
                         restored.append(f"~/{rel}")
 
         repair_permissions(cfg.paths.home_dir)
+
+    if temp_downloaded and temp_downloaded.is_file():
+        try:
+            temp_downloaded.unlink()
+        except OSError:
+            pass
 
     return restored

@@ -10,10 +10,37 @@ session:
   name: "colab-agy-main"
   # Working directory inside Colab's fast local disk (auto-synced to Drive)
   workspace_dir: "/workspace"
-  # Folder inside Google Drive (/content/drive/MyDrive/<drive_folder>)
+  # Folder inside Google Drive (MyDrive/<drive_folder> or rclone remote:<drive_folder>)
   drive_folder: "colab-agy-session"
   # Timezone for logs and shell
   timezone: "UTC"
+
+# ------------------------------------------------------------------------------
+# Persistent Storage Backend (Cross-Account Google Drive Support!)
+# ------------------------------------------------------------------------------
+# If your Colab Pro is on Account A, but you want to store state on YOUR Drive
+# (Account B), you have TWO built-in options:
+#   Option 1 (rclone — full isolation, Account A Drive is NOT mounted at all):
+#     Run `.\local\setup_rclone.ps1` once on your PC, log in with Account B,
+#     and paste the generated value into Colab Secret `RCLONE_CONFIG_B64`.
+#   Option 2 (drive_mount + Shared Folder shortcut):
+#     Share `colab-agy-session` from Account B to Account A (Editor), then in
+#     Account A's Drive click "Add shortcut to Drive" inside My Drive.
+storage:
+  # "auto"        -> uses rclone if RCLONE_CONFIG_B64 secret is set, else drive_mount
+  # "rclone"      -> force rclone (direct API sync to your personal Google Drive)
+  # "drive_mount" -> force standard Colab drive.mount('/content/drive')
+  backend: "auto"
+  rclone:
+    # Remote name in rclone.conf (auto-detected if only one remote exists)
+    remote_name: "gdrive"
+    # Optional override folder path inside the remote (empty = session.drive_folder)
+    remote_folder: ""
+    # Optional: also FUSE-mount your personal Drive at mount_point for direct browsing
+    mount_personal_drive: false
+    mount_point: "/content/my_drive"
+    # Parallel transfer threads for fast sync over Drive API
+    transfers: 8
 
 # ------------------------------------------------------------------------------
 # Antigravity CLI (`agy`) Settings

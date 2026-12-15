@@ -42,6 +42,9 @@ def main() -> int:
 
     kr = data.get("keyring", {})
     print(f"  Keyring : {'READY' if kr.get('ready') else 'inactive'} ({kr.get('dbus') or kr.get('reason', '')})")
+    st = data.get("storage", {})
+    if st:
+        print(f"  Storage : {st.get('backend', 'drive_mount')} ({st.get('root', '')})")
 
     agy = data.get("antigravity", {})
     rc = agy.get("remote_control", {})
