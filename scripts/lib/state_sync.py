@@ -240,6 +240,81 @@ def repair_permissions(home_dir: Path) -> None:
             pass
 
 
+def _extract_home_archive(archive_path: Path, home_dir: Path) -> list[str]:
+    """Safely extract `home/...` members from a tar.gz archive into home_dir."""
+    restored: list[str] = []
+    home_resolved = home_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tar:
+        for member in tar.getmembers():
+            if not member.name.startswith("home/"):
+                continue
+            rel = member.name[len("home/") :]
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                continue
+            target = (home_resolved / rel).resolve()
+            if home_resolved not in target.parents and target != home_resolved:
+                continue
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+            elif member.isfile():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                extracted = tar.extractfile(member)
+                if extracted is not None:
+                    target.write_bytes(extracted.read())
+                    restored.append(f"~/{rel}")
+    return restored
+
+
+def _apply_pending_seeds(cfg: SessionConfig, *, backend: str) -> list[str]:
+    """One-time unpack of any seed/*.tar.gz bundles placed in Google Drive.
+
+    Records applied seed filenames in ~/.gemini/.applied_seeds.json so newer
+    session edits are never overwritten by older seed archives on later boots.
+    """
+    marker_path = cfg.paths.home_dir / ".gemini" / ".applied_seeds.json"
+    applied: set[str] = set()
+    if marker_path.is_file():
+        try:
+            loaded = json.loads(marker_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                applied = {str(x) for x in loaded}
+        except Exception:
+            applied = set()
+
+    newly_applied: list[str] = []
+    if backend == "rclone":
+        seed_names = sorted(
+            f for f in rclone_list_files(cfg, "seed") if f.endswith(".tar.gz")
+        )
+        for name in seed_names:
+            if name in applied:
+                continue
+            tmp_arc = cfg.paths.runtime_dir / "seed_tmp" / name
+            if rclone_copy_down(cfg, f"seed/{name}", tmp_arc, is_file=True) and tmp_arc.is_file():
+                _extract_home_archive(tmp_arc, cfg.paths.home_dir)
+                applied.add(name)
+                newly_applied.append(f"seed:{name}")
+                try:
+                    tmp_arc.unlink()
+                except OSError:
+                    pass
+    else:
+        if cfg.paths.drive_seed.is_dir():
+            for arc in sorted(cfg.paths.drive_seed.glob("*.tar.gz")):
+                if arc.name in applied:
+                    continue
+                _extract_home_archive(arc, cfg.paths.home_dir)
+                applied.add(arc.name)
+                newly_applied.append(f"seed:{arc.name}")
+
+    if newly_applied:
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        marker_path.write_text(json.dumps(sorted(applied), indent=2) + "\n", encoding="utf-8")
+        repair_permissions(cfg.paths.home_dir)
+
+    return newly_applied
+
+
 def _restore_via_rclone(cfg: SessionConfig) -> dict[str, object]:
     if not _prepare_rclone(cfg):
         return {
@@ -264,6 +339,9 @@ def _restore_via_rclone(cfg: SessionConfig) -> dict[str, object]:
                 restored.append("~/ (rclone state/home)")
 
         repair_permissions(cfg.paths.home_dir)
+
+        # 1b. Apply any pending one-time seed/*.tar.gz bundles (e.g. imported conversations)
+        restored.extend(_apply_pending_seeds(cfg, backend="rclone"))
 
         # 2. Restore /workspace
         if cfg.raw["sync"].get("sync_workspace", True) and rclone_path_exists(cfg, "workspace"):
@@ -439,6 +517,9 @@ def restore_from_drive(cfg: SessionConfig) -> dict[str, object]:
                     restored.append(f"~/{rel}")
 
         repair_permissions(cfg.paths.home_dir)
+
+        # 1b. Apply any pending one-time seed/*.tar.gz bundles (e.g. imported conversations)
+        restored.extend(_apply_pending_seeds(cfg, backend="drive_mount"))
 
         # 2. Restore /workspace if Drive has content
         if cfg.raw["sync"].get("sync_workspace", True) and cfg.paths.drive_workspace.exists():
@@ -677,29 +758,8 @@ def restore_snapshot(cfg: SessionConfig, archive_path: Path) -> list[str]:
     if not resolved_archive.is_file():
         raise FileNotFoundError(f"Snapshot not found: {archive_path}")
 
-    restored: list[str] = []
-    home_resolved = cfg.paths.home_dir.resolve()
-
     with sync_lock(cfg.paths.sync_lock_file):
-        with tarfile.open(resolved_archive, "r:gz") as tar:
-            for member in tar.getmembers():
-                if not member.name.startswith("home/"):
-                    continue
-                rel = member.name[len("home/") :]
-                if not rel or rel.startswith("/") or ".." in Path(rel).parts:
-                    continue
-                target = (home_resolved / rel).resolve()
-                if home_resolved not in target.parents and target != home_resolved:
-                    continue
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                elif member.isfile():
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    extracted = tar.extractfile(member)
-                    if extracted is not None:
-                        target.write_bytes(extracted.read())
-                        restored.append(f"~/{rel}")
-
+        restored = _extract_home_archive(resolved_archive, cfg.paths.home_dir)
         repair_permissions(cfg.paths.home_dir)
 
     if temp_downloaded and temp_downloaded.is_file():

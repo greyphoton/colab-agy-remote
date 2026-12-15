@@ -343,6 +343,34 @@ class TestConfigAndSync(unittest.TestCase):
                 self.assertTrue(r_res["ok"])
                 self.assertEqual(r_res["backend"], "rclone")
 
+    def test_seed_archive_applies_once_without_clobbering_newer_edits(self) -> None:
+        import tarfile
+
+        cfg = load_config(repo_root=REPO_ROOT)
+        cfg.paths.ensure_drive_dirs()
+
+        # Build a seed tar.gz containing a conversation file under home/.gemini/antigravity/
+        src_file = self.base / "conv.pbtxt"
+        src_file.write_text('title: "Roysa VPN"\n', encoding="utf-8")
+        seed_arc = cfg.paths.drive_seed / "roysa-vpn.tar.gz"
+        with tarfile.open(seed_arc, "w:gz") as tar:
+            tar.add(src_file, arcname="home/.gemini/antigravity/annotations/test-id.pbtxt")
+
+        # First restore unpacks the seed
+        r1 = restore_from_drive(cfg)
+        self.assertTrue(r1["ok"])
+        self.assertIn("seed:roysa-vpn.tar.gz", r1["restored"])
+        target = self.home / ".gemini" / "antigravity" / "annotations" / "test-id.pbtxt"
+        self.assertEqual(target.read_text(encoding="utf-8"), 'title: "Roysa VPN"\n')
+
+        # Newer edit in session should NOT be overwritten by the seed on subsequent restores
+        target.write_text('title: "Roysa VPN Updated"\n', encoding="utf-8")
+        backup_to_drive(cfg, reason="after-seed")
+        r2 = restore_from_drive(cfg)
+        self.assertTrue(r2["ok"])
+        self.assertNotIn("seed:roysa-vpn.tar.gz", r2["restored"])
+        self.assertEqual(target.read_text(encoding="utf-8"), 'title: "Roysa VPN Updated"\n')
+
 
 if __name__ == "__main__":
     unittest.main()

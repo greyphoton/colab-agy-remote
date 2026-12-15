@@ -209,6 +209,10 @@ class RuntimePaths:
         return self.drive_root / "snapshots"
 
     @property
+    def drive_seed(self) -> Path:
+        return self.drive_root / "seed"
+
+    @property
     def drive_metadata(self) -> Path:
         return self.drive_root / "metadata"
 
@@ -228,6 +232,7 @@ class RuntimePaths:
             self.drive_cache_uv,
             self.drive_cache_hf,
             self.drive_snapshots,
+            self.drive_seed,
             self.drive_metadata,
         ]:
             d.mkdir(parents=True, exist_ok=True)
